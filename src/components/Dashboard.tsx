@@ -13,7 +13,8 @@ import {
   Check,
   X,
   Trash2,
-  Edit
+  Edit,
+  Database
 } from 'lucide-react';
 import { formatLargeNumberGerman, formatNumberGerman, formatIntegerGerman } from '../lib/utils';
 
@@ -203,9 +204,20 @@ export default function Dashboard({
                   <div className="p-3">
                     <div className="flex items-start justify-between mb-2">
                       <div className="flex-1">
-                        <h3 className="text-base font-bold text-gray-900 mb-1">
-                          {profile.name || `Lastprofil ${index + 1}`}
-                        </h3>
+                        <div className="flex items-center gap-2 mb-1 flex-wrap">
+                          <h3 className="text-base font-bold text-gray-900">
+                            {profile.name || `Lastprofil ${index + 1}`}
+                          </h3>
+                          {profile.profile_type && profile.profile_type !== 'unknown' && (
+                            <span className={`px-2 py-0.5 rounded-full text-[10px] font-medium ${
+                              profile.profile_type === 'consumer'
+                                ? 'bg-blue-100 text-blue-800'
+                                : 'bg-green-100 text-green-800'
+                            }`}>
+                              {profile.profile_type === 'consumer' ? '🏠 Verbraucher' : '⚡ Einspeiser'}
+                            </span>
+                          )}
+                        </div>
                         <div className="flex flex-wrap items-center gap-2 text-xs text-gray-600 mb-2">
                           {profile.customer_number && (
                             <div className="flex items-center bg-gray-50 px-1.5 py-0.5 rounded">
@@ -283,15 +295,42 @@ export default function Dashboard({
                           )}
                         </button>
                         {!isComparisonMode && (
-                          <button className="inline-flex items-center px-2 py-1.5 border border-gray-300 text-gray-700 font-medium rounded-lg hover:bg-gray-50 transition-colors">
-                            <Download className="h-3 w-3" />
-                          </button>
+                          <>
+                            <button
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onEditProfile?.(profile);
+                              }}
+                              className="inline-flex items-center px-2 py-1.5 border border-gray-300 text-gray-700 font-medium rounded-lg hover:bg-gray-50 hover:text-sky-600 transition-colors"
+                              title="Profil bearbeiten"
+                            >
+                              <Edit className="h-3 w-3" />
+                            </button>
+                            <button
+                              className="inline-flex items-center px-2 py-1.5 border border-gray-300 text-gray-700 font-medium rounded-lg hover:bg-gray-50 transition-colors"
+                              title="Herunterladen"
+                            >
+                              <Download className="h-3 w-3" />
+                            </button>
+                            <button
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                if (confirm(`Möchten Sie das Lastprofil "${profile.name}" wirklich löschen?`)) {
+                                  onDeleteProfile?.(profile.id);
+                                }
+                              }}
+                              className="inline-flex items-center px-2 py-1.5 border border-gray-300 text-red-500 font-medium rounded-lg hover:bg-red-50 hover:text-red-600 transition-colors"
+                              title="Lastprofil löschen"
+                            >
+                              <Trash2 className="h-3 w-3" />
+                            </button>
+                          </>
                         )}
                       </div>
                     </div>
 
                     {/* KPI Preview Cards */}
-                    <div className="grid grid-cols-2 lg:grid-cols-3 gap-1.5 mb-1.5">
+                    <div className="grid grid-cols-2 lg:grid-cols-4 gap-1.5 mb-1.5">
                       <div className="bg-gray-50 rounded p-1">
                         <div className="flex items-center">
                           <Zap className="h-3 w-3 text-sky-500 mr-1.5" />
@@ -338,69 +377,43 @@ export default function Dashboard({
                           </div>
                         </div>
                       </div>
+
+                      <div className="bg-gray-50 rounded p-1">
+                        <div className="flex items-center justify-between">
+                          <div className="flex items-center">
+                            <Database className="h-3 w-3 text-indigo-500 mr-1.5" />
+                            <div>
+                              <p className="text-[10px] text-gray-500 leading-tight">Datenpunkte</p>
+                              <p className="text-xs font-semibold">
+                                {profile.total_records
+                                  ? profile.total_records.toLocaleString('de-DE')
+                                  : 'N/A'
+                                }
+                              </p>
+                            </div>
+                          </div>
+                          {profile.data_quality_score && (
+                            <span className={`inline-flex items-center px-1.5 py-0.5 rounded-full text-[10px] font-medium ${
+                              profile.data_quality_score >= 90
+                                ? 'bg-emerald-100 text-emerald-800'
+                                : profile.data_quality_score >= 80
+                                ? 'bg-yellow-100 text-yellow-800'
+                                : 'bg-red-100 text-red-800'
+                            }`}>
+                              {profile.data_quality_score}%
+                            </span>
+                          )}
+                        </div>
+                      </div>
                     </div>
 
                     {/* Quality and Stats Footer */}
                     <div className="flex items-center justify-between pt-1.5 border-t border-gray-100">
                       <div className="flex items-center space-x-2 text-xs text-gray-500">
-                        <span>
-                          {profile.total_records
-                            ? `${profile.total_records.toLocaleString('de-DE')} Datenpunkte`
-                            : 'Datenpunkte unbekannt'
-                          }
-                        </span>
                         {profile.industry_sector && (
                           <span className="px-2 py-0.5 bg-gray-100 rounded-full text-[10px] font-medium">
                             {profile.industry_sector}
                           </span>
-                        )}
-                        {profile.profile_type && profile.profile_type !== 'unknown' && (
-                          <span className={`px-2 py-0.5 rounded-full text-[10px] font-medium ${
-                            profile.profile_type === 'consumer'
-                              ? 'bg-blue-100 text-blue-800'
-                              : 'bg-green-100 text-green-800'
-                          }`}>
-                            {profile.profile_type === 'consumer' ? '🏠 Verbraucher' : '⚡ Einspeiser'}
-                          </span>
-                        )}
-                      </div>
-                      <div className="flex items-center space-x-2">
-                        {profile.data_quality_score && (
-                          <span className={`inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-medium ${
-                            profile.data_quality_score >= 90
-                              ? 'bg-emerald-100 text-emerald-800'
-                              : profile.data_quality_score >= 80
-                              ? 'bg-yellow-100 text-yellow-800'
-                              : 'bg-red-100 text-red-800'
-                          }`}>
-                            Qualität: {profile.data_quality_score}%
-                          </span>
-                        )}
-                        {!isComparisonMode && (
-                          <>
-                            <button
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                onEditProfile?.(profile);
-                              }}
-                              className="text-gray-400 hover:text-sky-600 transition-colors p-0.5"
-                              title="Profil bearbeiten"
-                            >
-                              <Edit className="h-3 w-3" />
-                            </button>
-                          <button
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              if (confirm(`Möchten Sie das Lastprofil "${profile.name}" wirklich löschen?`)) {
-                                onDeleteProfile?.(profile.id);
-                              }
-                            }}
-                            className="text-red-400 hover:text-red-600 transition-colors p-0.5"
-                            title="Lastprofil löschen"
-                          >
-                            <Trash2 className="h-3 w-3" />
-                          </button>
-                          </>
                         )}
                       </div>
                     </div>
