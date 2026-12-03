@@ -1,10 +1,9 @@
 import { useState, useEffect, useMemo } from 'react';
 import { Upload, Trash2, RefreshCw, AlertCircle, CheckCircle, ChevronLeft, ChevronRight, Cloud, Info } from 'lucide-react';
 import { utcToCETDate } from '../lib/utils';
-import { supabase } from '../lib/supabase';
-import { parseEPEXSpotPricesFromFile, EPEXSpotPrice } from '../lib/epex-parser';
+import { parseEPEXSpotPricesFromFile } from '../lib/epex-parser';
 import { fetchSpotPricesFromEnergyCharts, formatFailedRanges } from '../lib/energy-charts-api';
-import { saveSpotPrices } from '../lib/spot-price-store';
+import { saveSpotPrices, getSpotPriceStatus, loadSpotPrices, deleteAllSpotPrices } from '../lib/spot-price-store';
 import { format, startOfMonth, startOfWeek, addYears, subYears, addMonths, subMonths, addWeeks, subWeeks, addDays, subDays } from 'date-fns';
 import { de } from 'date-fns/locale';
 import SpotPriceChart from './charts/SpotPriceChart';
@@ -72,60 +71,18 @@ export default function SpotPriceManagement() {
 
   async function loadSpotPriceStatus() {
     try {
-      const { data: { user } } = await supabase.auth.getUser();
+      const stored = await getSpotPriceStatus();
 
-      if (!user) {
-        const localData = localStorage.getItem('spot_prices_local');
-        if (localData) {
-          const parsed = JSON.parse(localData);
-          setStatus('loaded');
-          setDateRange(parsed.dateRange);
-        } else {
-          setStatus('empty');
-        }
-        return;
-      }
-
-      const { count, error: countError } = await supabase
-        .from('spot_prices')
-        .select('*', { count: 'exact', head: true })
-        .eq('user_id', user.id);
-
-      if (countError) throw countError;
-
-      if (!count || count === 0) {
+      if (stored.count === 0 || !stored.first || !stored.last) {
         setStatus('empty');
         setDateRange(null);
       } else {
-        const { data: firstData, error: firstError } = await supabase
-          .from('spot_prices')
-          .select('timestamp')
-          .eq('user_id', user.id)
-          .order('timestamp', { ascending: true })
-          .limit(1);
-
-        if (firstError) throw firstError;
-
-        const { data: lastData, error: lastError } = await supabase
-          .from('spot_prices')
-          .select('timestamp')
-          .eq('user_id', user.id)
-          .order('timestamp', { ascending: false })
-          .limit(1);
-
-        if (lastError) throw lastError;
-
-        if (firstData && lastData && firstData.length > 0 && lastData.length > 0) {
-          setStatus('loaded');
-          setDateRange({
-            start: utcToCETDate(new Date(firstData[0].timestamp)),
-            end: utcToCETDate(new Date(lastData[0].timestamp)),
-            totalHours: count,
-          });
-        } else {
-          setStatus('empty');
-          setDateRange(null);
-        }
+        setStatus('loaded');
+        setDateRange({
+          start: utcToCETDate(stored.first),
+          end: utcToCETDate(stored.last),
+          totalHours: stored.count,
+        });
       }
     } catch (err) {
       console.error('Error loading spot price status:', err);
@@ -148,43 +105,13 @@ export default function SpotPriceManagement() {
         throw new Error(parseResult.error || 'Failed to parse file');
       }
 
-      const { data: { user } } = await supabase.auth.getUser();
-
-      if (!user) {
-        localStorage.setItem('spot_prices_local', JSON.stringify({
-          data: parseResult.data.map(price => ({
-            timestamp: price.timestamp.toISOString(),
-            price_eur_mwh: price.priceEurMwh,
-            price_ct_kwh: price.priceCtKwh,
-          })),
-          dateRange: parseResult.dateRange,
-        }));
-        setSuccess(`Successfully loaded ${parseResult.data.length} spot prices`);
-        await loadSpotPriceStatus();
-      } else {
-        const spotPriceRecords = parseResult.data.map((price: EPEXSpotPrice) => ({
-          user_id: user.id,
-          timestamp: price.timestamp.toISOString(),
-          price_eur_mwh: price.priceEurMwh,
-          price_ct_kwh: price.priceCtKwh,
-        }));
-
-        const batchSize = 1000;
-        for (let i = 0; i < spotPriceRecords.length; i += batchSize) {
-          const batch = spotPriceRecords.slice(i, i + batchSize);
-          const { error: upsertError } = await supabase
-            .from('spot_prices')
-            .upsert(batch, {
-              onConflict: 'user_id,timestamp',
-              ignoreDuplicates: false
-            });
-
-          if (upsertError) throw upsertError;
-        }
-
-        setSuccess(`Successfully loaded ${parseResult.data.length} spot prices`);
-        await loadSpotPriceStatus();
+      const saveResult = await saveSpotPrices(parseResult.data);
+      if (saveResult.error) {
+        throw new Error(`Speichern abgebrochen nach ${saveResult.saved} von ${saveResult.total} Preisen: ${saveResult.error}`);
       }
+
+      setSuccess(`Successfully loaded ${parseResult.data.length} spot prices`);
+      await loadSpotPriceStatus();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to upload spot prices');
     } finally {
@@ -197,27 +124,12 @@ export default function SpotPriceManagement() {
     if (!confirm('Are you sure you want to delete all spot price data?')) return;
 
     try {
-      const { data: { user } } = await supabase.auth.getUser();
+      await deleteAllSpotPrices();
 
-      if (!user) {
-        localStorage.removeItem('spot_prices_local');
-        setSuccess('Spot prices deleted successfully');
-        setShowChart(false);
-        setSpotPriceData([]);
-        await loadSpotPriceStatus();
-      } else {
-        const { error } = await supabase
-          .from('spot_prices')
-          .delete()
-          .eq('user_id', user.id);
-
-        if (error) throw error;
-
-        setSuccess('Spot prices deleted successfully');
-        setShowChart(false);
-        setSpotPriceData([]);
-        await loadSpotPriceStatus();
-      }
+      setSuccess('Spot prices deleted successfully');
+      setShowChart(false);
+      setSpotPriceData([]);
+      await loadSpotPriceStatus();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to delete spot prices');
     }
@@ -269,113 +181,29 @@ export default function SpotPriceManagement() {
 
   async function loadFullSpotPriceData() {
     try {
-      const { data: { user } } = await supabase.auth.getUser();
+      const stored = await loadSpotPrices();
+      if (stored.length === 0) throw new Error('No spot prices found');
 
-      if (!user) {
-        const localData = localStorage.getItem('spot_prices_local');
-        if (!localData) throw new Error('No spot prices found');
+      const data: SpotPriceData[] = stored.map(sp => ({
+        timestamp: utcToCETDate(sp.timestamp),
+        priceCtKwh: sp.priceCtKwh,
+      }));
 
-        const parsed = JSON.parse(localData);
-        const data: SpotPriceData[] = parsed.data.map((sp: any) => ({
-          timestamp: utcToCETDate(new Date(sp.timestamp)),
-          priceCtKwh: parseFloat(sp.price_ct_kwh),
-        }));
+      setSpotPriceData(data);
 
-        setSpotPriceData(data);
-        if (data.length > 0) {
-          const today = new Date();
-          today.setHours(0, 0, 0, 0);
-          const firstDataDate = new Date(data[0].timestamp);
-          firstDataDate.setHours(0, 0, 0, 0);
-          const lastDataDate = new Date(data[data.length - 1].timestamp);
-          lastDataDate.setHours(0, 0, 0, 0);
+      const today = new Date();
+      today.setHours(0, 0, 0, 0);
+      const firstDataDate = new Date(data[0].timestamp);
+      firstDataDate.setHours(0, 0, 0, 0);
+      const lastDataDate = new Date(data[data.length - 1].timestamp);
+      lastDataDate.setHours(0, 0, 0, 0);
 
-          if (today < firstDataDate) {
-            setSelectedDate(firstDataDate);
-          } else if (today > lastDataDate) {
-            setSelectedDate(lastDataDate);
-          } else {
-            setSelectedDate(today);
-          }
-        }
+      if (today < firstDataDate) {
+        setSelectedDate(firstDataDate);
+      } else if (today > lastDataDate) {
+        setSelectedDate(lastDataDate);
       } else {
-        let allSpotPrices: any[] = [];
-        let from = 0;
-        const batchSize = 1000;
-        let hasMore = true;
-
-        console.log('🔄 Starting to load all spot prices in batches...');
-
-        while (hasMore) {
-          const to = from + batchSize - 1;
-          const { data: spotPricesData, error: spotError } = await supabase
-            .from('spot_prices')
-            .select('timestamp, price_ct_kwh')
-            .eq('user_id', user.id)
-            .order('timestamp', { ascending: true })
-            .range(from, to);
-
-          if (spotError) throw spotError;
-
-          if (!spotPricesData || spotPricesData.length === 0) {
-            hasMore = false;
-          } else {
-            allSpotPrices.push(...spotPricesData);
-            console.log(`📦 Loaded batch ${Math.floor(from / batchSize) + 1}: ${spotPricesData.length} records (total: ${allSpotPrices.length})`);
-
-            if (spotPricesData.length < batchSize) {
-              hasMore = false;
-            } else {
-              from = to + 1;
-            }
-          }
-        }
-
-        if (allSpotPrices.length === 0) {
-          throw new Error('No spot prices found');
-        }
-
-        const spotPricesData = allSpotPrices;
-
-        const data: SpotPriceData[] = spotPricesData.map((sp: any) => ({
-          timestamp: utcToCETDate(new Date(sp.timestamp)),
-          priceCtKwh: parseFloat(sp.price_ct_kwh),
-        }));
-
-        console.log('✅ Loaded spot prices:', {
-          total: data.length,
-          first: data[0]?.timestamp,
-          last: data[data.length - 1]?.timestamp
-        });
-
-        setSpotPriceData(data);
-        if (data.length > 0) {
-          const today = new Date();
-          today.setHours(0, 0, 0, 0);
-          const firstDataDate = new Date(data[0].timestamp);
-          firstDataDate.setHours(0, 0, 0, 0);
-          const lastDataDate = new Date(data[data.length - 1].timestamp);
-          lastDataDate.setHours(0, 0, 0, 0);
-
-          console.log('📅 Date selection logic:', {
-            today,
-            firstDataDate,
-            lastDataDate,
-            todayBeforeFirst: today < firstDataDate,
-            todayAfterLast: today > lastDataDate
-          });
-
-          if (today < firstDataDate) {
-            console.log('Setting selectedDate to firstDataDate:', firstDataDate);
-            setSelectedDate(firstDataDate);
-          } else if (today > lastDataDate) {
-            console.log('Setting selectedDate to lastDataDate:', lastDataDate);
-            setSelectedDate(lastDataDate);
-          } else {
-            console.log('Setting selectedDate to today:', today);
-            setSelectedDate(today);
-          }
-        }
+        setSelectedDate(today);
       }
 
       setShowChart(true);

@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import { X, Zap } from 'lucide-react';
-import { signUp, signIn } from '../lib/supabase';
+import { signIn } from '../lib/backend';
 
 interface AuthModalProps {
   isOpen: boolean;

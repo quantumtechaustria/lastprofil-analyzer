@@ -38,8 +38,8 @@ export interface FailedRange extends DateRange {
   error: string;
 }
 
-const SUPABASE_URL = import.meta.env.VITE_SUPABASE_URL;
-const SUPABASE_ANON_KEY = import.meta.env.VITE_SUPABASE_ANON_KEY;
+/** Eigener Abruf mit gemeinsamem Zwischenspeicher (public/api/energy-charts.php) */
+const PROXY_URL = `${import.meta.env.BASE_URL}api/energy-charts.php`;
 
 /** Pause zwischen zwei Monatsabrufen (die API drosselt schnelle Folgen) */
 const CHUNK_DELAY_MS = 600;
@@ -57,7 +57,7 @@ type ChunkResult =
 async function fetchChunk(chunk: DateRange): Promise<ChunkResult> {
   const startStr = formatDateForApi(chunk.start);
   const endStr = formatDateForApi(chunk.end);
-  const url = `${SUPABASE_URL}/functions/v1/energy-charts-proxy?startDate=${startStr}&endDate=${endStr}`;
+  const url = `${PROXY_URL}?startDate=${startStr}&endDate=${endStr}`;
 
   let lastError = 'Unbekannter Fehler beim API-Abruf';
   let rateLimited = false;
@@ -69,11 +69,7 @@ async function fetchChunk(chunk: DateRange): Promise<ChunkResult> {
 
     let response: Response;
     try {
-      response = await fetch(url, {
-        headers: {
-          'Authorization': `Bearer ${SUPABASE_ANON_KEY}`,
-        },
-      });
+      response = await fetch(url, { credentials: 'same-origin' });
     } catch (error) {
       // Netzwerkfehler: erneut versuchen
       lastError = error instanceof Error ? error.message : 'Netzwerkfehler beim API-Abruf';

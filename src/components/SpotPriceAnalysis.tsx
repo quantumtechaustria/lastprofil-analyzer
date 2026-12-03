@@ -1,9 +1,8 @@
 import { useState, useEffect } from 'react';
 import { AlertCircle, Calculator, Loader2, TrendingDown, TrendingUp, Zap, DollarSign, Info } from 'lucide-react';
-import { supabase } from '../lib/supabase';
 import { calculateSpotPriceCosts } from '../lib/spot-price-cost-calculator';
 import { fetchSpotPriceRanges, daysToMonthlyRanges, formatFailedRanges } from '../lib/energy-charts-api';
-import { saveSpotPrices } from '../lib/spot-price-store';
+import { saveSpotPrices, getSpotPriceStatus, loadSpotPrices } from '../lib/spot-price-store';
 import { SPOT_COMPARISON_LABELS } from '../lib/spot-comparison';
 import type { SpotComparisonType } from '../lib/spot-comparison';
 import type { SpotPriceCostResult } from '../lib/spot-price-cost-calculator';
@@ -72,24 +71,8 @@ export default function SpotPriceAnalysis({ profile, onResultChange }: SpotPrice
 
   async function checkSpotPricesAvailable() {
     try {
-      const { data: { user } } = await supabase.auth.getUser();
-
-      if (!user) {
-        const localData = localStorage.getItem('spot_prices_local');
-        setSpotPricesAvailable(!!localData);
-        setLoading(false);
-        return;
-      }
-
-      const { data, error } = await supabase
-        .from('spot_prices')
-        .select('id')
-        .eq('user_id', user.id)
-        .limit(1);
-
-      if (error) throw error;
-
-      setSpotPricesAvailable(data && data.length > 0);
+      const stored = await getSpotPriceStatus();
+      setSpotPricesAvailable(stored.count > 0);
     } catch (err) {
       console.error('Error checking spot prices:', err);
       setSpotPricesAvailable(false);
@@ -99,60 +82,13 @@ export default function SpotPriceAnalysis({ profile, onResultChange }: SpotPrice
   }
 
   async function loadStoredSpotPrices(): Promise<Array<{ timestamp: Date; priceCtKwh: number }>> {
-    const { data: { user } } = await supabase.auth.getUser();
+    const stored = await loadSpotPrices();
+    if (stored.length === 0) throw new Error('Keine Spot-Preise gefunden');
 
-    let spotPrices: Array<{ timestamp: Date; priceCtKwh: number }>;
-
-    if (!user) {
-      const localData = localStorage.getItem('spot_prices_local');
-      if (!localData) throw new Error('Keine Spot-Preise gefunden');
-
-      const parsed = JSON.parse(localData);
-      spotPrices = parsed.data.map((sp: any) => ({
-        timestamp: utcToCETDate(new Date(sp.timestamp)),
-        priceCtKwh: parseFloat(sp.price_ct_kwh),
-      }));
-    } else {
-      let allSpotPrices: any[] = [];
-      let from = 0;
-      const batchSize = 1000;
-      let hasMore = true;
-
-      while (hasMore) {
-        const to = from + batchSize - 1;
-        const { data: spotPricesData, error: spotError } = await supabase
-          .from('spot_prices')
-          .select('timestamp, price_ct_kwh')
-          .eq('user_id', user.id)
-          .order('timestamp', { ascending: true })
-          .range(from, to);
-
-        if (spotError) throw spotError;
-
-        if (!spotPricesData || spotPricesData.length === 0) {
-          hasMore = false;
-        } else {
-          allSpotPrices.push(...spotPricesData);
-
-          if (spotPricesData.length < batchSize) {
-            hasMore = false;
-          } else {
-            from = to + 1;
-          }
-        }
-      }
-
-      if (allSpotPrices.length === 0) {
-        throw new Error('Keine Spot-Preise gefunden');
-      }
-
-      spotPrices = allSpotPrices.map((sp: any) => ({
-        timestamp: utcToCETDate(new Date(sp.timestamp)),
-        priceCtKwh: parseFloat(sp.price_ct_kwh),
-      }));
-    }
-
-    return spotPrices;
+    return stored.map(sp => ({
+      timestamp: utcToCETDate(sp.timestamp),
+      priceCtKwh: sp.priceCtKwh,
+    }));
   }
 
   function runCalculation(spotPrices: Array<{ timestamp: Date; priceCtKwh: number }>): SpotPriceCostResult {

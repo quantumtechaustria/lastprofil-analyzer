@@ -6,6 +6,20 @@
       "runtimeExecutable": "npm",
       "runtimeArgs": ["run", "dev", "--", "--port", "5173", "--strictPort"],
       "port": 5173
+    },
+    {
+      "name": "lastprofil-api",
+      "runtimeExecutable": "php",
+      "runtimeArgs": [
+        "-d", "extension_dir=C:/Users/Sascha/scoop/apps/php/current/ext",
+        "-d", "extension=pdo_sqlite",
+        "-d", "extension=curl",
+        "-d", "extension=openssl",
+        "-d", "curl.cainfo=C:/Program Files/Git/mingw64/ssl/certs/ca-bundle.crt",
+        "-S", "127.0.0.1:8081",
+        "-t", "public"
+      ],
+      "port": 8081
     }
   ]
 }

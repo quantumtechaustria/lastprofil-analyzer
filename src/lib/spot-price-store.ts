@@ -1,4 +1,4 @@
-import { supabase } from './supabase';
+import { apiRequest } from './backend';
 
 export interface SpotPriceToSave {
   timestamp: Date;
@@ -15,88 +15,67 @@ export interface SaveSpotPricesResult {
   error?: string;
 }
 
-const LOCAL_STORAGE_KEY = 'spot_prices_local';
-const BATCH_SIZE = 1000;
+export interface StoredSpotPrice {
+  /** Tatsächlicher Zeitpunkt (UTC); für die Anzeige mit utcToCETDate umrechnen */
+  timestamp: Date;
+  priceCtKwh: number;
+}
+
+export interface SpotPriceStatus {
+  count: number;
+  first: Date | null;
+  last: Date | null;
+}
+
+const BATCH_SIZE = 5000;
 const BATCH_ATTEMPTS = 2;
+
+/** Anzahl und Zeitraum der gespeicherten Spotpreise des angemeldeten Benutzers. */
+export async function getSpotPriceStatus(): Promise<SpotPriceStatus> {
+  const status = await apiRequest<{ count: number; first: number | null; last: number | null }>(
+    'spot-prices.php?action=status'
+  );
+  return {
+    count: status.count,
+    first: status.first !== null ? new Date(status.first * 1000) : null,
+    last: status.last !== null ? new Date(status.last * 1000) : null,
+  };
+}
+
+/** Alle gespeicherten Spotpreise des angemeldeten Benutzers, zeitlich aufsteigend. */
+export async function loadSpotPrices(): Promise<StoredSpotPrice[]> {
+  const data = await apiRequest<{ ts: number[]; eur: number[] }>('spot-prices.php?action=list');
+  return data.ts.map((seconds, index) => ({
+    timestamp: new Date(seconds * 1000),
+    priceCtKwh: data.eur[index] / 10,
+  }));
+}
 
 /**
  * Speichert Spotpreise und ergänzt dabei den vorhandenen Bestand (gleiche
- * Zeitpunkte werden überschrieben). Angemeldet in Supabase, sonst lokal im
- * Browser. Bricht das Speichern ab, sagt das Ergebnis, wie viele Preise
- * gespeichert wurden, statt den Rest stillschweigend zu verlieren.
+ * Zeitpunkte werden überschrieben). Bricht das Speichern ab, sagt das Ergebnis,
+ * wie viele Preise gespeichert wurden, statt den Rest stillschweigend zu verlieren.
  */
 export async function saveSpotPrices(prices: SpotPriceToSave[]): Promise<SaveSpotPricesResult> {
   const total = prices.length;
-  if (total === 0) return { saved: 0, total };
-
-  const { data: { user } } = await supabase.auth.getUser();
-
-  if (!user) {
-    try {
-      const merged = new Map<string, { timestamp: string; price_eur_mwh: number; price_ct_kwh: number }>();
-
-      const existing = localStorage.getItem(LOCAL_STORAGE_KEY);
-      if (existing) {
-        const parsed = JSON.parse(existing);
-        (parsed.data || []).forEach((sp: any) => merged.set(new Date(sp.timestamp).toISOString(), sp));
-      }
-
-      prices.forEach(price => {
-        const timestamp = price.timestamp.toISOString();
-        merged.set(timestamp, {
-          timestamp,
-          price_eur_mwh: price.priceEurMwh,
-          price_ct_kwh: price.priceCtKwh,
-        });
-      });
-
-      const data = Array.from(merged.values()).sort((a, b) => a.timestamp.localeCompare(b.timestamp));
-
-      localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify({
-        data,
-        dateRange: {
-          start: data[0].timestamp,
-          end: data[data.length - 1].timestamp,
-          totalHours: data.length,
-        },
-      }));
-
-      return { saved: total, total };
-    } catch (err) {
-      return {
-        saved: 0,
-        total,
-        error: err instanceof Error ? err.message : 'Lokales Speichern fehlgeschlagen',
-      };
-    }
-  }
-
-  const records = prices.map(price => ({
-    user_id: user.id,
-    timestamp: price.timestamp.toISOString(),
-    price_eur_mwh: price.priceEurMwh,
-    price_ct_kwh: price.priceCtKwh,
-  }));
-
   let saved = 0;
 
-  for (let i = 0; i < records.length; i += BATCH_SIZE) {
-    const batch = records.slice(i, i + BATCH_SIZE);
+  for (let i = 0; i < prices.length; i += BATCH_SIZE) {
+    const batch = prices.slice(i, i + BATCH_SIZE);
+    const body = {
+      ts: batch.map(price => Math.round(price.timestamp.getTime() / 1000)),
+      eur: batch.map(price => price.priceEurMwh),
+    };
+
     let lastError = '';
-
     for (let attempt = 0; attempt < BATCH_ATTEMPTS; attempt++) {
-      const { error } = await supabase
-        .from('spot_prices')
-        .upsert(batch, {
-          onConflict: 'user_id,timestamp',
-          ignoreDuplicates: false,
-        });
-
-      if (!error) {
+      try {
+        await apiRequest('spot-prices.php?action=save', body);
         lastError = '';
         break;
+      } catch (err) {
+        lastError = err instanceof Error ? err.message : 'Speichern fehlgeschlagen';
       }
-      lastError = error.message;
     }
 
     if (lastError) {
@@ -107,4 +86,8 @@ export async function saveSpotPrices(prices: SpotPriceToSave[]): Promise<SaveSpo
   }
 
   return { saved, total };
+}
+
+export async function deleteAllSpotPrices(): Promise<void> {
+  await apiRequest('spot-prices.php?action=delete', {});
 }

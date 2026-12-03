@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import Layout from './components/Layout';
 import AuthModal from './components/AuthModal';
+import SetPasswordForm from './components/SetPasswordForm';
 import Dashboard from './components/Dashboard';
 import FileUpload from './components/FileUpload';
 import LoadProfiles from './components/LoadProfiles';
@@ -8,7 +9,7 @@ import BillingPage from './components/BillingPage';
 import SpotPriceManagement from './components/SpotPriceManagement';
 import ParticipationFactor from './components/ParticipationFactor';
 import EditProfileModal from './components/profile/EditProfileModal';
-import { getCurrentUser, signOut } from './lib/supabase';
+import { getCurrentUser, signOut } from './lib/backend';
 
 // Funktion zum Laden der initialen Profile aus localStorage
 const getInitialLoadProfiles = (): any[] => {
@@ -30,7 +31,14 @@ const getInitialLoadProfiles = (): any[] => {
   }
 };
 
+// Einladungslink: https://.../#einladung=<Token>
+const getInviteToken = (): string | null => {
+  const match = window.location.hash.match(/^#einladung=([0-9a-f]{64})$/);
+  return match ? match[1] : null;
+};
+
 function App() {
+  const [inviteToken, setInviteToken] = useState<string | null>(getInviteToken());
   const [user, setUser] = useState<any>(null);
   const [loading, setLoading] = useState(true);
   const [showAuthModal, setShowAuthModal] = useState(false);
@@ -183,6 +191,34 @@ function App() {
     return (
       <div className="min-h-screen bg-[#f6f8fb] flex items-center justify-center">
         <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-sky-500"></div>
+      </div>
+    );
+  }
+
+  if (inviteToken) {
+    const leaveInvite = () => {
+      window.history.replaceState(null, '', window.location.pathname);
+      setInviteToken(null);
+    };
+
+    return (
+      <div className="min-h-screen bg-gradient-to-br from-sky-600 via-sky-500 to-emerald-500 flex items-center justify-center px-4">
+        <div className="max-w-md w-full">
+          <div className="text-center mb-8">
+            <h1 className="text-5xl font-bold text-white mb-4">
+              Lastprofil Analyzer
+            </h1>
+          </div>
+
+          <SetPasswordForm
+            token={inviteToken}
+            onSuccess={() => {
+              leaveInvite();
+              checkUser();
+            }}
+            onCancel={leaveInvite}
+          />
+        </div>
       </div>
     );
   }

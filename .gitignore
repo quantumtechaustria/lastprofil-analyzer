@@ -23,3 +23,9 @@ dist-ssr
 *.sln
 *.sw?
 .env
+
+# Server-Konfiguration und lokale Entwicklungsdatenbank
+server/config.local.php
+server/config.production.php
+server/*.sqlite
+public/api/config.php

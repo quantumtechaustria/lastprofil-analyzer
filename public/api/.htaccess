@@ -1,0 +1,6 @@
+# Konfiguration und Hilfsdateien nie direkt ausliefern
+<FilesMatch "^(config|lib)\.php$">
+  Require all denied
+</FilesMatch>
+
+Options -Indexes

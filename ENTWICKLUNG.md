@@ -1,5 +1,9 @@
 # Weiterentwicklung mit Cursor & Claude Code
 
+> **Stand Dezember 2026:** Das Backend ist von Supabase zu Hostinger (PHP + MySQL)
+> umgezogen. Alles zu Supabase, `.env` und Netlify in dieser Anleitung ist überholt;
+> lokales Setup, Benutzerverwaltung und Deployment stehen aktuell in der `README.md`.
+
 Diese Anleitung bringt dich vom bolt.new-Export zu einem vollständigen lokalen
 Entwicklungs-Setup mit **Cursor**, **Claude Code**, **GitHub** und deiner
 bestehenden **Supabase**-Datenbank. Die Befehle sind für **Windows** (PowerShell,
