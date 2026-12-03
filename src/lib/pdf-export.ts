@@ -3,6 +3,8 @@ import html2canvas from 'html2canvas';
 import { format } from 'date-fns';
 import { de } from 'date-fns/locale';
 import { formatNumberGerman, formatIntegerGerman, formatLargeNumberGerman } from './utils';
+import { SPOT_COMPARISON_LABELS } from './spot-comparison';
+import type { SpotComparisonType } from './spot-comparison';
 
 interface ProfileData {
   name: string;
@@ -45,6 +47,18 @@ export interface SpotAnalysisData {
     costEur: number;
     avgPriceCtKwh: number;
   }>;
+  coverage?: {
+    matchedIntervals: number;
+    unmatchedIntervals: number;
+    unmatchedConsumptionKwh: number;
+    unmatchedSharePercent: number;
+    unmatchedByMonth: Array<{
+      month: string;
+      intervals: number;
+      consumptionKwh: number;
+      sharePercent: number;
+    }>;
+  };
 }
 
 export interface PDFReportData {
@@ -60,6 +74,8 @@ export interface PDFReportData {
   spotHandlingFee?: number;
   spotDateRange?: { start: string; end: string };
   spotEgComparisonPrice?: number;
+  /** Bezeichnung des Vergleichspreises: EG-Preis (Standard) oder Fixpreis */
+  spotComparisonType?: SpotComparisonType;
   fixedPriceAnalysis?: FixedPriceAnalysisData;
 }
 
@@ -861,6 +877,58 @@ async function generatePage2(
   }
 }
 
+/**
+ * Zeichnet einen Hinweiskasten, wenn für Teile des Zeitraums keine Spotpreise
+ * vorlagen. Gibt die neue y-Position zurück (unverändert, wenn nichts fehlt).
+ */
+function drawSpotCoverageNote(
+  pdf: jsPDF,
+  spot: SpotAnalysisData,
+  isProducer: boolean,
+  y: number
+): number {
+  const coverage = spot.coverage;
+  if (!coverage || coverage.unmatchedIntervals <= 0) return y;
+
+  const pageWidth = pdf.internal.pageSize.getWidth();
+  const boxWidth = pageWidth - 30;
+  const totalIntervals = coverage.matchedIntervals + coverage.unmatchedIntervals;
+
+  const months = coverage.unmatchedByMonth.map(m => {
+    const [year, month] = m.month.split('-');
+    const monthName = format(new Date(parseInt(year), parseInt(month) - 1), 'MMM yyyy', { locale: de });
+    return `${monthName} (${formatNumberGerman(m.sharePercent)} %)`;
+  }).join(', ');
+
+  const title = `Hinweis: Spotpreise unvollständig - ${formatIntegerGerman(coverage.unmatchedConsumptionKwh)} kWh (${formatNumberGerman(coverage.unmatchedSharePercent)} %) nicht bewertet`;
+  const body = `Für ${formatIntegerGerman(coverage.unmatchedIntervals)} von ${formatIntegerGerman(totalIntervals)} Viertelstunden im Zeitraum liegt kein Spotpreis vor. `
+    + `Diese Mengen sind in ${isProducer ? 'Gesamteinspeisung, Gutschrift' : 'Gesamtverbrauch, Kosten'} und Ø Spotpreis nicht enthalten. `
+    + `Betroffen: ${months}.`;
+
+  pdf.setFontSize(8);
+  pdf.setFont('helvetica', 'normal');
+  const bodyLines: string[] = pdf.splitTextToSize(body, boxWidth - 10);
+  const lineHeight = 3.6;
+  const boxHeight = 11 + bodyLines.length * lineHeight + 2;
+
+  pdf.setFillColor(colors.yellow50);
+  pdf.roundedRect(15, y, boxWidth, boxHeight, 3, 3, 'F');
+  pdf.setDrawColor(colors.amber500);
+  pdf.setLineWidth(0.5);
+  pdf.roundedRect(15, y, boxWidth, boxHeight, 3, 3, 'S');
+
+  pdf.setFontSize(9);
+  pdf.setFont('helvetica', 'bold');
+  pdf.setTextColor('#92400e');
+  pdf.text(title, 20, y + 6.5);
+
+  pdf.setFontSize(8);
+  pdf.setFont('helvetica', 'normal');
+  pdf.text(bodyLines, 20, y + 11.5);
+
+  return y + boxHeight + 8;
+}
+
 function generateSpotAnalysisPage(
   pdf: jsPDF,
   data: PDFReportData,
@@ -985,6 +1053,8 @@ function generateSpotAnalysisPage(
 
   y += kpiHeight + 10;
 
+  y = drawSpotCoverageNote(pdf, spot, isProducer, y);
+
   if (hasHandlingFee) {
     const feeAmount = spot.totalConsumptionKwh * handlingFee / 100;
     const totalWithFee = isProducer ? spot.totalCostEur - feeAmount : spot.totalCostEur + feeAmount;
@@ -1090,6 +1160,7 @@ function generateSpotEgComparisonPage(
   const spot = data.spotAnalysis!;
   const handlingFee = data.spotHandlingFee || 0;
   const egPrice = data.spotEgComparisonPrice!;
+  const labels = SPOT_COMPARISON_LABELS[data.spotComparisonType || 'eg'];
   const isProducer = spotProfile.profile_type === 'producer';
   let y = 0;
 
@@ -1099,7 +1170,7 @@ function generateSpotEgComparisonPage(
   pdf.setTextColor('#ffffff');
   pdf.setFontSize(24);
   pdf.setFont('helvetica', 'bold');
-  pdf.text('Vergleich: Spot vs. EG-Preis', 15, 15);
+  pdf.text(`Vergleich: Spot vs. ${labels.price}`, 15, 15);
 
   pdf.setFontSize(12);
   pdf.setFont('helvetica', 'normal');
@@ -1159,7 +1230,7 @@ function generateSpotEgComparisonPage(
   pdf.setFontSize(9);
   pdf.setFont('helvetica', 'normal');
   pdf.setTextColor('#b45309');
-  pdf.text(`EG-${isProducer ? 'Gutschrift' : 'Kosten'}`, egBoxX + boxWidth / 2, y + 9, { align: 'center' });
+  pdf.text(`${labels.short}-${isProducer ? 'Gutschrift' : 'Kosten'}`, egBoxX + boxWidth / 2, y + 9, { align: 'center' });
   pdf.setFontSize(20);
   pdf.setFont('helvetica', 'bold');
   pdf.setTextColor('#92400e');
@@ -1167,7 +1238,7 @@ function generateSpotEgComparisonPage(
   pdf.setFontSize(8);
   pdf.setFont('helvetica', 'normal');
   pdf.setTextColor(colors.slate500);
-  pdf.text(`Festpreis: ${formatNumberGerman(egPrice)} ct/kWh`, egBoxX + boxWidth / 2, y + 28, { align: 'center' });
+  pdf.text(`${labels.priceNote}: ${formatNumberGerman(egPrice)} ct/kWh`, egBoxX + boxWidth / 2, y + 28, { align: 'center' });
 
   // Difference box
   const diffBoxX = egBoxX + boxWidth + 4;
@@ -1184,7 +1255,7 @@ function generateSpotEgComparisonPage(
   pdf.setFontSize(9);
   pdf.setFont('helvetica', 'normal');
   pdf.setTextColor(diffTextColor);
-  pdf.text(spotIsBetter ? 'Vorteil Spot' : 'Vorteil EG', diffBoxX + boxWidth / 2, y + 9, { align: 'center' });
+  pdf.text(spotIsBetter ? 'Vorteil Spot' : `Vorteil ${labels.short}`, diffBoxX + boxWidth / 2, y + 9, { align: 'center' });
   pdf.setFontSize(20);
   pdf.setFont('helvetica', 'bold');
   pdf.text(`${formatNumberGerman(Math.abs(difference))} EUR`, diffBoxX + boxWidth / 2, y + 20, { align: 'center' });
@@ -1192,8 +1263,8 @@ function generateSpotEgComparisonPage(
   pdf.setFont('helvetica', 'normal');
   pdf.setTextColor(colors.slate500);
   const diffDesc = isProducer
-    ? (spotIsBetter ? 'Spot-Gutschrift hoeher' : 'EG-Gutschrift hoeher')
-    : (spotIsBetter ? 'Spot-Kosten niedriger' : 'EG-Kosten niedriger');
+    ? (spotIsBetter ? 'Spot-Gutschrift hoeher' : `${labels.short}-Gutschrift hoeher`)
+    : (spotIsBetter ? 'Spot-Kosten niedriger' : `${labels.short}-Kosten niedriger`);
   pdf.text(diffDesc, diffBoxX + boxWidth / 2, y + 28, { align: 'center' });
 
   y += 46;
@@ -1217,7 +1288,7 @@ function generateSpotEgComparisonPage(
     pdf.text('Monat', 20, y + 5);
     pdf.text(isProducer ? 'Einspeisung (kWh)' : 'Verbrauch (kWh)', 75, y + 5, { align: 'right' });
     pdf.text(`Spot${handlingFee > 0 ? ' + Fee' : ''} (EUR)`, 115, y + 5, { align: 'right' });
-    pdf.text('EG (EUR)', 150, y + 5, { align: 'right' });
+    pdf.text(`${labels.short} (EUR)`, 150, y + 5, { align: 'right' });
     pdf.text('Differenz (EUR)', pageWidth - 20, y + 5, { align: 'right' });
     y += 10;
 
@@ -1294,11 +1365,13 @@ function generateSpotEgComparisonPage(
   pdf.setFontSize(8);
   pdf.setFont('helvetica', 'normal');
   pdf.setTextColor(colors.slate600);
-  pdf.text(`EG-Preis: ${formatNumberGerman(egPrice)} ct/kWh`, 20, y + 14);
+  pdf.text(`${labels.price}: ${formatNumberGerman(egPrice)} ct/kWh`, 20, y + 14);
   if (handlingFee > 0) {
     pdf.text(`Handling Fee: ${formatNumberGerman(handlingFee)} ct/kWh`, 80, y + 14);
   }
   pdf.text(`Ø Spotpreis (gewichtet): ${formatNumberGerman(spot.averagePriceCtKwh)} ct/kWh`, handlingFee > 0 ? 140 : 80, y + 14);
+
+  drawSpotCoverageNote(pdf, spot, isProducer, y + 26);
 }
 
 function generateFixedPriceAnalysisPage(

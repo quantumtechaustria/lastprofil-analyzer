@@ -47,6 +47,7 @@ export default function LoadProfiles({
   const [markup, setMarkup] = useState<number>(2.0);
   const [spotAnalysisResult, setSpotAnalysisResult] = useState<any>(null);
   const [spotEgComparisonPrice, setSpotEgComparisonPrice] = useState<number | undefined>(undefined);
+  const [spotComparisonType, setSpotComparisonType] = useState<'eg' | 'fix'>('eg');
   const [spotHandlingFee, setSpotHandlingFee] = useState<number>(0);
   const [spotDateRange, setSpotDateRange] = useState<{ start: string; end: string }>({ start: '', end: '' });
   const [fixedPriceAnalysisResult, setFixedPriceAnalysisResult] = useState<any>(null);
@@ -518,6 +519,7 @@ export default function LoadProfiles({
             spotHandlingFee={spotHandlingFee}
             spotDateRange={spotDateRange}
             spotEgComparisonPrice={spotEgComparisonPrice}
+            spotComparisonType={spotComparisonType}
             fixedPriceAnalysis={fixedPriceAnalysisResult}
             onBeforeExport={async () => {
               // Ensure the load profile chart (captured by ID for the PDF) is
@@ -591,11 +593,12 @@ export default function LoadProfiles({
           <div className={activeAnalysisTab === 'spot' ? '' : 'hidden'}>
             <SpotPriceAnalysis
               profile={selectedProfiles[0]}
-              onResultChange={(result, fee, start, end, egPrice) => {
+              onResultChange={(result, fee, start, end, egPrice, comparisonType) => {
                 setSpotAnalysisResult(result);
                 setSpotHandlingFee(fee);
                 setSpotDateRange({ start, end });
                 setSpotEgComparisonPrice(egPrice);
+                setSpotComparisonType(comparisonType || 'eg');
               }}
             />
           </div>

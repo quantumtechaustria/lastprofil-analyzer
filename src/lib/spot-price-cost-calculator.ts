@@ -28,6 +28,28 @@ export interface SpotPriceCostResult {
     priceCtKwh: number;
     costEur: number;
   }>;
+  coverage: SpotPriceCoverage;
+}
+
+/**
+ * Abdeckung der Lastdaten durch Spotpreise. Intervalle ohne Spotpreis fließen
+ * nicht in Verbrauch, Kosten und Durchschnittspreis ein.
+ */
+export interface SpotPriceCoverage {
+  matchedIntervals: number;
+  unmatchedIntervals: number;
+  unmatchedConsumptionKwh: number;
+  /** Anteil der nicht bewerteten Energie an der Energie im Zeitraum (0–100) */
+  unmatchedSharePercent: number;
+  unmatchedByMonth: Array<{
+    month: string;
+    intervals: number;
+    consumptionKwh: number;
+    /** Anteil an der Energie des Monats (0–100) */
+    sharePercent: number;
+  }>;
+  /** Tage (YYYY-MM-DD, lokale Zeit) mit mindestens einer Viertelstunde ohne Preis */
+  unmatchedDays: string[];
 }
 
 export function calculateSpotPriceCosts(
@@ -48,11 +70,29 @@ export function calculateSpotPriceCosts(
   }
 
   const spotPriceMap = new Map<string, number>();
+  // Anzahl Preise je Stunde: genau einer bedeutet Stundenauflösung (z. B. vor 10/2025)
+  const pricesPerHour = new Map<string, number>();
 
   spotPrices.forEach(sp => {
     const key = makeKey(sp.timestamp);
+    if (!spotPriceMap.has(key)) {
+      const hourKey = key.slice(0, 13);
+      pricesPerHour.set(hourKey, (pricesPerHour.get(hourKey) || 0) + 1);
+    }
     spotPriceMap.set(key, sp.priceCtKwh);
   });
+
+  // Preis für eine Viertelstunde: exakter Treffer, sonst der Stundenpreis,
+  // wenn für die Stunde nur ein einzelner Preis zur vollen Stunde vorliegt.
+  function findPrice(key: string): number | undefined {
+    const exact = spotPriceMap.get(key);
+    if (exact !== undefined) return exact;
+    const hourKey = key.slice(0, 13);
+    if (pricesPerHour.get(hourKey) === 1) {
+      return spotPriceMap.get(`${hourKey}:00`);
+    }
+    return undefined;
+  }
 
   console.log('Spot price map created:', {
     mapSize: spotPriceMap.size,
@@ -71,19 +111,28 @@ export function calculateSpotPriceCosts(
 
   let matchedCount = 0;
   let unmatchedCount = 0;
+  let unmatchedConsumptionKwh = 0;
+  const unmatchedMonthMap = new Map<string, { intervals: number; consumptionKwh: number }>();
+  const unmatchedDaySet = new Set<string>();
 
   loadProfileData.forEach(point => {
     const key = makeKey(point.timestamp);
-    const spotPrice = spotPriceMap.get(key);
+    const spotPrice = findPrice(key);
+    const energyKwh = dataUnit === 'kW' ? point.power_kw * 0.25 : point.power_kw;
 
     if (spotPrice === undefined) {
       unmatchedCount++;
-      console.log('No spot price for:', key);
+      unmatchedConsumptionKwh += energyKwh;
+      unmatchedDaySet.add(key.slice(0, 10));
+      const monthKey = key.slice(0, 7);
+      const month = unmatchedMonthMap.get(monthKey) || { intervals: 0, consumptionKwh: 0 };
+      month.intervals++;
+      month.consumptionKwh += energyKwh;
+      unmatchedMonthMap.set(monthKey, month);
       return;
     }
 
     matchedCount++;
-    const energyKwh = dataUnit === 'kW' ? point.power_kw * 0.25 : point.power_kw;
     const costEur = (energyKwh * spotPrice) / 100;
 
     totalConsumptionKwh += energyKwh;
@@ -192,6 +241,27 @@ export function calculateSpotPriceCosts(
     }))
     .sort((a, b) => a.month.localeCompare(b.month));
 
+  const periodKwh = totalConsumptionKwh + unmatchedConsumptionKwh;
+  const coverage: SpotPriceCoverage = {
+    matchedIntervals: matchedCount,
+    unmatchedIntervals: unmatchedCount,
+    unmatchedConsumptionKwh,
+    unmatchedSharePercent: periodKwh > 0 ? (unmatchedConsumptionKwh / periodKwh) * 100 : 0,
+    unmatchedByMonth: Array.from(unmatchedMonthMap.entries())
+      .map(([month, data]) => {
+        const matchedKwh = monthlyMap.get(month)?.consumptionKwh || 0;
+        const monthKwh = matchedKwh + data.consumptionKwh;
+        return {
+          month,
+          intervals: data.intervals,
+          consumptionKwh: data.consumptionKwh,
+          sharePercent: monthKwh > 0 ? (data.consumptionKwh / monthKwh) * 100 : 0,
+        };
+      })
+      .sort((a, b) => a.month.localeCompare(b.month)),
+    unmatchedDays: Array.from(unmatchedDaySet).sort(),
+  };
+
   const finalResult = {
     totalConsumptionKwh,
     totalCostEur,
@@ -200,6 +270,7 @@ export function calculateSpotPriceCosts(
     dailyResults,
     monthlyResults,
     quarterHourResults,
+    coverage,
   };
 
   console.log('Spot Price Cost Calculation - Results:', {

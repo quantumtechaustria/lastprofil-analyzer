@@ -13,6 +13,7 @@ interface PDFExportButtonProps {
   spotHandlingFee?: number;
   spotDateRange?: { start: string; end: string };
   spotEgComparisonPrice?: number;
+  spotComparisonType?: 'eg' | 'fix';
   fixedPriceAnalysis?: any;
   onBeforeExport?: () => void | Promise<void>;
 }
@@ -28,6 +29,7 @@ export default function PDFExportButton({
   spotHandlingFee,
   spotDateRange,
   spotEgComparisonPrice,
+  spotComparisonType,
   fixedPriceAnalysis,
   onBeforeExport,
 }: PDFExportButtonProps) {
@@ -76,6 +78,7 @@ export default function PDFExportButton({
         spotHandlingFee,
         spotDateRange,
         spotEgComparisonPrice,
+        spotComparisonType,
         fixedPriceAnalysis,
       };
 

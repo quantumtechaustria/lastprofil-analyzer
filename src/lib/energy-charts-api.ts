@@ -1,7 +1,7 @@
 export interface EnergyChartsApiResponse {
   license_info: string;
   unix_seconds: number[];
-  price: number[];
+  price: Array<number | null>;
   unit: string;
   deprecated?: boolean;
 }
@@ -22,92 +22,151 @@ export interface EnergyChartsFetchResult {
     totalHours: number;
   };
   licenseInfo?: string;
+  /**
+   * Zeiträume, die trotz Wiederholung nicht geladen werden konnten.
+   * Kann auch bei success === true gefüllt sein (Teilergebnis).
+   */
+  failedRanges?: FailedRange[];
+}
+
+export interface DateRange {
+  start: Date;
+  end: Date;
+}
+
+export interface FailedRange extends DateRange {
+  error: string;
 }
 
 const SUPABASE_URL = import.meta.env.VITE_SUPABASE_URL;
 const SUPABASE_ANON_KEY = import.meta.env.VITE_SUPABASE_ANON_KEY;
 
-export async function fetchSpotPricesFromEnergyCharts(
-  startDate: Date,
-  endDate: Date
-): Promise<EnergyChartsFetchResult> {
-  try {
-    const allSpotPrices: EnergyChartsSpotPrice[] = [];
-    let licenseInfo = '';
+/** Pause zwischen zwei Monatsabrufen (die API drosselt schnelle Folgen) */
+const CHUNK_DELAY_MS = 600;
+/** Wartezeiten vor den Wiederholungen bei Rate-Limit, Serverfehler oder Netzwerkfehler */
+const RETRY_DELAYS_MS = [2000, 5000, 10000];
 
-    const chunks = splitIntoMonthlyChunks(startDate, endDate);
+const RATE_LIMIT_MESSAGE = 'API Rate Limit erreicht. Bitte versuchen Sie es später erneut.';
 
-    for (const chunk of chunks) {
-      const startStr = formatDateForApi(chunk.start);
-      const endStr = formatDateForApi(chunk.end);
+const wait = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 
-      const url = `${SUPABASE_URL}/functions/v1/energy-charts-proxy?startDate=${startStr}&endDate=${endStr}`;
+type ChunkResult =
+  | { ok: true; prices: EnergyChartsSpotPrice[]; licenseInfo: string }
+  | { ok: false; error: string; rateLimited: boolean };
 
-      const response = await fetch(url, {
+async function fetchChunk(chunk: DateRange): Promise<ChunkResult> {
+  const startStr = formatDateForApi(chunk.start);
+  const endStr = formatDateForApi(chunk.end);
+  const url = `${SUPABASE_URL}/functions/v1/energy-charts-proxy?startDate=${startStr}&endDate=${endStr}`;
+
+  let lastError = 'Unbekannter Fehler beim API-Abruf';
+  let rateLimited = false;
+
+  for (let attempt = 0; attempt <= RETRY_DELAYS_MS.length; attempt++) {
+    if (attempt > 0) {
+      await wait(RETRY_DELAYS_MS[attempt - 1]);
+    }
+
+    let response: Response;
+    try {
+      response = await fetch(url, {
         headers: {
           'Authorization': `Bearer ${SUPABASE_ANON_KEY}`,
         },
       });
+    } catch (error) {
+      // Netzwerkfehler: erneut versuchen
+      lastError = error instanceof Error ? error.message : 'Netzwerkfehler beim API-Abruf';
+      rateLimited = false;
+      continue;
+    }
 
-      if (!response.ok) {
-        if (response.status === 429) {
-          return {
-            success: false,
-            error: 'API Rate Limit erreicht. Bitte versuchen Sie es später erneut.',
-          };
+    if (!response.ok) {
+      rateLimited = response.status === 429;
+      lastError = rateLimited
+        ? RATE_LIMIT_MESSAGE
+        : `API Fehler: ${response.status} ${response.statusText}`;
+      // Nur vorübergehende Fehler wiederholen
+      if (rateLimited || response.status >= 500) continue;
+      return { ok: false, error: lastError, rateLimited: false };
+    }
+
+    const apiData: EnergyChartsApiResponse = await response.json();
+
+    if (!apiData.unix_seconds || !apiData.price) {
+      return { ok: false, error: 'Ungültige API Antwort: Fehlende Daten', rateLimited: false };
+    }
+
+    if (apiData.unix_seconds.length !== apiData.price.length) {
+      return { ok: false, error: 'Ungültige API Antwort: Datenlängen stimmen nicht überein', rateLimited: false };
+    }
+
+    const prices: EnergyChartsSpotPrice[] = [];
+    apiData.unix_seconds.forEach((unixSeconds, index) => {
+      const priceEurMwh = apiData.price[index];
+      // Noch nicht veröffentlichte Preise kommen als null und dürfen nicht als 0 gespeichert werden
+      if (priceEurMwh === null || priceEurMwh === undefined || !Number.isFinite(priceEurMwh)) return;
+      prices.push({
+        timestamp: new Date(unixSeconds * 1000),
+        priceEurMwh,
+        priceCtKwh: priceEurMwh / 10,
+      });
+    });
+
+    return { ok: true, prices, licenseInfo: apiData.license_info || '' };
+  }
+
+  return { ok: false, error: lastError, rateLimited };
+}
+
+export async function fetchSpotPricesFromEnergyCharts(
+  startDate: Date,
+  endDate: Date
+): Promise<EnergyChartsFetchResult> {
+  return fetchSpotPriceRanges(splitIntoMonthlyChunks(startDate, endDate));
+}
+
+/**
+ * Lädt Spotpreise für die angegebenen Zeiträume (je Zeitraum ein API-Abruf).
+ * Bereits geladene Zeiträume bleiben erhalten, auch wenn ein späterer Abruf
+ * scheitert; die gescheiterten stehen dann in failedRanges.
+ */
+export async function fetchSpotPriceRanges(ranges: DateRange[]): Promise<EnergyChartsFetchResult> {
+  try {
+    const allSpotPrices: EnergyChartsSpotPrice[] = [];
+    const failedRanges: FailedRange[] = [];
+    let licenseInfo = '';
+
+    for (let i = 0; i < ranges.length; i++) {
+      if (i > 0) {
+        await wait(CHUNK_DELAY_MS);
+      }
+
+      const result = await fetchChunk(ranges[i]);
+
+      if (!result.ok) {
+        failedRanges.push({ ...ranges[i], error: result.error });
+        if (result.rateLimited) {
+          // Weitere Abrufe würden ebenfalls gedrosselt: Rest als offen melden
+          ranges.slice(i + 1).forEach(rest => failedRanges.push({ ...rest, error: result.error }));
+          break;
         }
-        return {
-          success: false,
-          error: `API Fehler: ${response.status} ${response.statusText}`,
-        };
-      }
-
-      const apiData: EnergyChartsApiResponse = await response.json();
-
-      if (!apiData.unix_seconds || !apiData.price) {
-        return {
-          success: false,
-          error: 'Ungültige API Antwort: Fehlende Daten',
-        };
-      }
-
-      if (apiData.unix_seconds.length === 0) {
         continue;
       }
 
-      if (apiData.unix_seconds.length !== apiData.price.length) {
-        return {
-          success: false,
-          error: 'Ungültige API Antwort: Datenlängen stimmen nicht überein',
-        };
+      allSpotPrices.push(...result.prices);
+      if (result.licenseInfo && !licenseInfo) {
+        licenseInfo = result.licenseInfo;
       }
-
-      const chunkPrices: EnergyChartsSpotPrice[] = apiData.unix_seconds.map((unixSeconds, index) => {
-        const timestamp = new Date(unixSeconds * 1000);
-
-        const priceEurMwh = apiData.price[index];
-        const priceCtKwh = priceEurMwh / 10;
-
-        return {
-          timestamp,
-          priceEurMwh,
-          priceCtKwh,
-        };
-      });
-
-      allSpotPrices.push(...chunkPrices);
-
-      if (apiData.license_info && !licenseInfo) {
-        licenseInfo = apiData.license_info;
-      }
-
-      await new Promise(resolve => setTimeout(resolve, 100));
     }
 
     if (allSpotPrices.length === 0) {
       return {
         success: false,
-        error: 'Keine Daten für den ausgewählten Zeitraum verfügbar',
+        error: failedRanges.length > 0
+          ? failedRanges[0].error
+          : 'Keine Daten für den ausgewählten Zeitraum verfügbar',
+        failedRanges,
       };
     }
 
@@ -124,6 +183,7 @@ export async function fetchSpotPricesFromEnergyCharts(
       data: allSpotPrices,
       dateRange,
       licenseInfo,
+      failedRanges,
     };
   } catch (error) {
     return {
@@ -131,6 +191,40 @@ export async function fetchSpotPricesFromEnergyCharts(
       error: error instanceof Error ? error.message : 'Unbekannter Fehler beim API-Abruf',
     };
   }
+}
+
+/**
+ * Fasst einzelne Tage (YYYY-MM-DD, lokale Zeit) zu einem Zeitraum je Monat
+ * zusammen: vom ersten bis zum letzten betroffenen Tag des Monats.
+ */
+export function daysToMonthlyRanges(days: string[]): DateRange[] {
+  const byMonth = new Map<string, { first: string; last: string }>();
+
+  days.forEach(day => {
+    const monthKey = day.slice(0, 7);
+    const entry = byMonth.get(monthKey);
+    if (!entry) {
+      byMonth.set(monthKey, { first: day, last: day });
+    } else {
+      if (day < entry.first) entry.first = day;
+      if (day > entry.last) entry.last = day;
+    }
+  });
+
+  const toLocalDate = (day: string) => {
+    const [year, month, date] = day.split('-').map(Number);
+    return new Date(year, month - 1, date);
+  };
+
+  return Array.from(byMonth.keys()).sort().map(monthKey => {
+    const { first, last } = byMonth.get(monthKey)!;
+    return { start: toLocalDate(first), end: toLocalDate(last) };
+  });
+}
+
+export function formatFailedRanges(failedRanges: FailedRange[]): string {
+  const fmt = (d: Date) => `${String(d.getDate()).padStart(2, '0')}.${String(d.getMonth() + 1).padStart(2, '0')}.${d.getFullYear()}`;
+  return failedRanges.map(r => `${fmt(r.start)} - ${fmt(r.end)}`).join(', ');
 }
 
 function splitIntoMonthlyChunks(startDate: Date, endDate: Date): Array<{ start: Date; end: Date }> {

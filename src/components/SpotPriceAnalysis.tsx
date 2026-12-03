@@ -2,6 +2,10 @@ import { useState, useEffect } from 'react';
 import { AlertCircle, Calculator, Loader2, TrendingDown, TrendingUp, Zap, DollarSign, Info } from 'lucide-react';
 import { supabase } from '../lib/supabase';
 import { calculateSpotPriceCosts } from '../lib/spot-price-cost-calculator';
+import { fetchSpotPriceRanges, daysToMonthlyRanges, formatFailedRanges } from '../lib/energy-charts-api';
+import { saveSpotPrices } from '../lib/spot-price-store';
+import { SPOT_COMPARISON_LABELS } from '../lib/spot-comparison';
+import type { SpotComparisonType } from '../lib/spot-comparison';
 import type { SpotPriceCostResult } from '../lib/spot-price-cost-calculator';
 import { formatNumberGerman, formatLargeNumberGerman, formatIntegerGerman, formatNumberGerman3Decimals, utcToCETDate } from '../lib/utils';
 import { format } from 'date-fns';
@@ -9,7 +13,7 @@ import { de } from 'date-fns/locale';
 
 interface SpotPriceAnalysisProps {
   profile: any;
-  onResultChange?: (result: SpotPriceCostResult | null, handlingFee: number, startDate: string, endDate: string, egComparisonPrice?: number) => void;
+  onResultChange?: (result: SpotPriceCostResult | null, handlingFee: number, startDate: string, endDate: string, egComparisonPrice?: number, comparisonType?: SpotComparisonType) => void;
 }
 
 export default function SpotPriceAnalysis({ profile, onResultChange }: SpotPriceAnalysisProps) {
@@ -29,13 +33,17 @@ export default function SpotPriceAnalysis({ profile, onResultChange }: SpotPrice
   const [handlingFee, setHandlingFee] = useState<string>('');
   const [egComparisonEnabled, setEgComparisonEnabled] = useState(false);
   const [egComparisonPrice, setEgComparisonPrice] = useState<string>('');
+  const [comparisonType, setComparisonType] = useState<SpotComparisonType>('eg');
+  const comparisonLabels = SPOT_COMPARISON_LABELS[comparisonType];
+  const [calcStatus, setCalcStatus] = useState<string | null>(null);
+  const [gapFillMessage, setGapFillMessage] = useState<string | null>(null);
 
   useEffect(() => {
     if (result) {
       const egPrice = egComparisonEnabled && parseFloat(egComparisonPrice) > 0 ? parseFloat(egComparisonPrice) : undefined;
-      onResultChange?.(result, parseFloat(handlingFee) || 0, startDate, endDate, egPrice);
+      onResultChange?.(result, parseFloat(handlingFee) || 0, startDate, endDate, egPrice, comparisonType);
     }
-  }, [handlingFee, egComparisonEnabled, egComparisonPrice]);
+  }, [handlingFee, egComparisonEnabled, egComparisonPrice, comparisonType]);
 
   useEffect(() => {
     checkSpotPricesAvailable();
@@ -48,8 +56,10 @@ export default function SpotPriceAnalysis({ profile, onResultChange }: SpotPrice
         const minDate = new Date(Math.min(...timestamps.map(d => d.getTime())));
         const maxDate = new Date(Math.max(...timestamps.map(d => d.getTime())));
 
-        const minStr = minDate.toISOString().split('T')[0];
-        const maxStr = maxDate.toISOString().split('T')[0];
+        // Lokales Datum verwenden: toISOString() rechnet in UTC um und
+        // verschiebt z. B. den 01.03. 00:00 auf den 28.02.
+        const minStr = format(minDate, 'yyyy-MM-dd');
+        const maxStr = format(maxDate, 'yyyy-MM-dd');
 
         setDateRange({ min: minStr, max: maxStr });
         setStartDate(minStr);
@@ -88,6 +98,136 @@ export default function SpotPriceAnalysis({ profile, onResultChange }: SpotPrice
     }
   }
 
+  async function loadStoredSpotPrices(): Promise<Array<{ timestamp: Date; priceCtKwh: number }>> {
+    const { data: { user } } = await supabase.auth.getUser();
+
+    let spotPrices: Array<{ timestamp: Date; priceCtKwh: number }>;
+
+    if (!user) {
+      const localData = localStorage.getItem('spot_prices_local');
+      if (!localData) throw new Error('Keine Spot-Preise gefunden');
+
+      const parsed = JSON.parse(localData);
+      spotPrices = parsed.data.map((sp: any) => ({
+        timestamp: utcToCETDate(new Date(sp.timestamp)),
+        priceCtKwh: parseFloat(sp.price_ct_kwh),
+      }));
+    } else {
+      let allSpotPrices: any[] = [];
+      let from = 0;
+      const batchSize = 1000;
+      let hasMore = true;
+
+      while (hasMore) {
+        const to = from + batchSize - 1;
+        const { data: spotPricesData, error: spotError } = await supabase
+          .from('spot_prices')
+          .select('timestamp, price_ct_kwh')
+          .eq('user_id', user.id)
+          .order('timestamp', { ascending: true })
+          .range(from, to);
+
+        if (spotError) throw spotError;
+
+        if (!spotPricesData || spotPricesData.length === 0) {
+          hasMore = false;
+        } else {
+          allSpotPrices.push(...spotPricesData);
+
+          if (spotPricesData.length < batchSize) {
+            hasMore = false;
+          } else {
+            from = to + 1;
+          }
+        }
+      }
+
+      if (allSpotPrices.length === 0) {
+        throw new Error('Keine Spot-Preise gefunden');
+      }
+
+      spotPrices = allSpotPrices.map((sp: any) => ({
+        timestamp: utcToCETDate(new Date(sp.timestamp)),
+        priceCtKwh: parseFloat(sp.price_ct_kwh),
+      }));
+    }
+
+    return spotPrices;
+  }
+
+  function runCalculation(spotPrices: Array<{ timestamp: Date; priceCtKwh: number }>): SpotPriceCostResult {
+    const filterStartDate = startDate ? new Date(startDate + 'T00:00:00') : null;
+    const filterEndDate = endDate ? new Date(endDate + 'T23:59:59') : null;
+
+    console.log('Starting spot price calculation with:', {
+      profileDataLength: profile.parsedData.length,
+      spotPricesLength: spotPrices.length,
+      dataUnit: profile.data_unit,
+      filterStartDate,
+      filterEndDate,
+    });
+
+    let filteredProfileData = profile.parsedData;
+
+    if (filterStartDate && filterEndDate) {
+      filteredProfileData = profile.parsedData.filter((point: any) => {
+        const timestamp = new Date(point.timestamp);
+        return timestamp >= filterStartDate && timestamp <= filterEndDate;
+      });
+
+      console.log(`Filtered profile data from ${profile.parsedData.length} to ${filteredProfileData.length} entries`);
+    }
+
+    const loadProfileData = filteredProfileData.map((point: any) => ({
+      timestamp: new Date(point.timestamp),
+      power_kw: point.power_kw,
+    }));
+
+    const filteredSpotPrices = filterStartDate && filterEndDate
+      ? spotPrices.filter(sp => sp.timestamp >= filterStartDate && sp.timestamp <= filterEndDate)
+      : spotPrices;
+
+    console.log('Filtered spot prices:', {
+      original: spotPrices.length,
+      filtered: filteredSpotPrices.length,
+    });
+
+    return calculateSpotPriceCosts(
+      loadProfileData,
+      filteredSpotPrices,
+      profile.data_unit || 'kW'
+    );
+  }
+
+  /**
+   * Lädt Spotpreise für Tage ohne Preis von der API nach und speichert sie.
+   * Gibt zurück, wie viele Preise gespeichert wurden, und einen Hinweistext.
+   */
+  async function fillSpotPriceGaps(days: string[]): Promise<{ saved: number; message: string | null }> {
+    const fetchResult = await fetchSpotPriceRanges(daysToMonthlyRanges(days));
+    const notes: string[] = [];
+    let saved = 0;
+
+    if (fetchResult.data && fetchResult.data.length > 0) {
+      const saveResult = await saveSpotPrices(fetchResult.data);
+      saved = saveResult.saved;
+      if (saved > 0) {
+        notes.push(`${formatIntegerGerman(saved)} Spotpreise wurden für fehlende Zeiträume automatisch nachgeladen.`);
+      }
+      if (saveResult.error) {
+        notes.push(`Speichern abgebrochen: nur ${formatIntegerGerman(saveResult.saved)} von ${formatIntegerGerman(saveResult.total)} Preisen gespeichert (${saveResult.error}).`);
+      }
+    }
+
+    if (fetchResult.failedRanges && fetchResult.failedRanges.length > 0) {
+      notes.push(`Nicht geladen: ${formatFailedRanges(fetchResult.failedRanges)} (${fetchResult.failedRanges[0].error})`);
+    } else if (!fetchResult.success && fetchResult.error) {
+      notes.push(`Nachladen fehlender Spotpreise nicht möglich: ${fetchResult.error}`);
+    }
+
+    return { saved, message: notes.length > 0 ? notes.join(' ') : null };
+  }
+
   async function handleCalculate() {
     if (!profile?.parsedData) {
       setError('Profil-Daten nicht verfügbar');
@@ -95,112 +235,32 @@ export default function SpotPriceAnalysis({ profile, onResultChange }: SpotPrice
     }
 
     setCalculating(true);
+    setCalcStatus(null);
+    setGapFillMessage(null);
     setError(null);
 
     try {
-      const { data: { user } } = await supabase.auth.getUser();
+      let calculationResult = runCalculation(await loadStoredSpotPrices());
 
-      let spotPrices: Array<{ timestamp: Date; priceCtKwh: number }>;
-
-      if (!user) {
-        const localData = localStorage.getItem('spot_prices_local');
-        if (!localData) throw new Error('Keine Spot-Preise gefunden');
-
-        const parsed = JSON.parse(localData);
-        spotPrices = parsed.data.map((sp: any) => ({
-          timestamp: utcToCETDate(new Date(sp.timestamp)),
-          priceCtKwh: parseFloat(sp.price_ct_kwh),
-        }));
-      } else {
-        let allSpotPrices: any[] = [];
-        let from = 0;
-        const batchSize = 1000;
-        let hasMore = true;
-
-        while (hasMore) {
-          const to = from + batchSize - 1;
-          const { data: spotPricesData, error: spotError } = await supabase
-            .from('spot_prices')
-            .select('timestamp, price_ct_kwh')
-            .eq('user_id', user.id)
-            .order('timestamp', { ascending: true })
-            .range(from, to);
-
-          if (spotError) throw spotError;
-
-          if (!spotPricesData || spotPricesData.length === 0) {
-            hasMore = false;
-          } else {
-            allSpotPrices.push(...spotPricesData);
-
-            if (spotPricesData.length < batchSize) {
-              hasMore = false;
-            } else {
-              from = to + 1;
-            }
-          }
+      // Fehlen Preise im Zeitraum, einmal von der API nachladen und neu rechnen
+      if (calculationResult.coverage.unmatchedIntervals > 0) {
+        setCalcStatus('Lade fehlende Spotpreise nach...');
+        const fill = await fillSpotPriceGaps(calculationResult.coverage.unmatchedDays);
+        if (fill.saved > 0) {
+          calculationResult = runCalculation(await loadStoredSpotPrices());
         }
-
-        if (allSpotPrices.length === 0) {
-          throw new Error('Keine Spot-Preise gefunden');
-        }
-
-        spotPrices = allSpotPrices.map((sp: any) => ({
-          timestamp: utcToCETDate(new Date(sp.timestamp)),
-          priceCtKwh: parseFloat(sp.price_ct_kwh),
-        }));
+        setGapFillMessage(fill.message);
       }
-
-      const filterStartDate = startDate ? new Date(startDate + 'T00:00:00') : null;
-      const filterEndDate = endDate ? new Date(endDate + 'T23:59:59') : null;
-
-      console.log('Starting spot price calculation with:', {
-        profileDataLength: profile.parsedData.length,
-        spotPricesLength: spotPrices.length,
-        dataUnit: profile.data_unit,
-        filterStartDate,
-        filterEndDate,
-      });
-
-      let filteredProfileData = profile.parsedData;
-
-      if (filterStartDate && filterEndDate) {
-        filteredProfileData = profile.parsedData.filter((point: any) => {
-          const timestamp = new Date(point.timestamp);
-          return timestamp >= filterStartDate && timestamp <= filterEndDate;
-        });
-
-        console.log(`Filtered profile data from ${profile.parsedData.length} to ${filteredProfileData.length} entries`);
-      }
-
-      const loadProfileData = filteredProfileData.map((point: any) => ({
-        timestamp: new Date(point.timestamp),
-        power_kw: point.power_kw,
-      }));
-
-      const filteredSpotPrices = filterStartDate && filterEndDate
-        ? spotPrices.filter(sp => sp.timestamp >= filterStartDate && sp.timestamp <= filterEndDate)
-        : spotPrices;
-
-      console.log('Filtered spot prices:', {
-        original: spotPrices.length,
-        filtered: filteredSpotPrices.length,
-      });
-
-      const calculationResult = calculateSpotPriceCosts(
-        loadProfileData,
-        filteredSpotPrices,
-        profile.data_unit || 'kW'
-      );
 
       setResult(calculationResult);
       const egPrice = egComparisonEnabled && parseFloat(egComparisonPrice) > 0 ? parseFloat(egComparisonPrice) : undefined;
-      onResultChange?.(calculationResult, parseFloat(handlingFee) || 0, startDate, endDate, egPrice);
+      onResultChange?.(calculationResult, parseFloat(handlingFee) || 0, startDate, endDate, egPrice, comparisonType);
     } catch (err) {
       console.error('Error calculating spot price costs:', err);
       setError(err instanceof Error ? err.message : 'Fehler bei der Berechnung');
     } finally {
       setCalculating(false);
+      setCalcStatus(null);
     }
   }
 
@@ -340,7 +400,7 @@ export default function SpotPriceAnalysis({ profile, onResultChange }: SpotPrice
           {calculating ? (
             <>
               <Loader2 className="h-5 w-5 animate-spin" />
-              Berechne...
+              {calcStatus || 'Berechne...'}
             </>
           ) : (
             <>
@@ -360,6 +420,43 @@ export default function SpotPriceAnalysis({ profile, onResultChange }: SpotPrice
 
       {result && (
         <>
+          {gapFillMessage && (
+            <div className="bg-blue-50 border border-blue-200 rounded-lg p-4 flex items-start gap-3">
+              <Info className="h-5 w-5 text-blue-600 flex-shrink-0 mt-0.5" />
+              <p className="text-sm text-blue-900">{gapFillMessage}</p>
+            </div>
+          )}
+
+          {result.coverage.unmatchedIntervals > 0 && (
+            <div className="bg-amber-50 border border-amber-300 rounded-lg p-4 flex items-start gap-3">
+              <AlertCircle className="h-5 w-5 text-amber-600 flex-shrink-0 mt-0.5" />
+              <div className="text-sm text-amber-900">
+                <p className="font-semibold mb-1">
+                  Spotpreise unvollständig: {formatIntegerGerman(result.coverage.unmatchedConsumptionKwh)} kWh
+                  {' '}({formatNumberGerman(result.coverage.unmatchedSharePercent)} %) nicht bewertet
+                </p>
+                <p>
+                  Für {formatIntegerGerman(result.coverage.unmatchedIntervals)} von{' '}
+                  {formatIntegerGerman(result.coverage.matchedIntervals + result.coverage.unmatchedIntervals)}{' '}
+                  Viertelstunden im Zeitraum liegt kein Spotpreis vor. Diese Mengen fehlen in{' '}
+                  {isProducer ? 'Gesamteinspeisung, Gutschrift' : 'Gesamtverbrauch, Kosten'} und Ø Spotpreis.
+                </p>
+                <p className="mt-1">
+                  <span className="font-medium">Betroffen:</span>{' '}
+                  {result.coverage.unmatchedByMonth.map(m => {
+                    const [year, month] = m.month.split('-');
+                    const monthName = format(new Date(parseInt(year), parseInt(month) - 1), 'MMMM yyyy', { locale: de });
+                    return `${monthName} (${formatNumberGerman(m.sharePercent)} %)`;
+                  }).join(', ')}
+                </p>
+                <p className="mt-1">
+                  Das automatische Nachladen hat diese Lücken nicht geschlossen. Bitte später erneut berechnen
+                  oder die Spotpreise in der Spotpreis-Verwaltung laden.
+                </p>
+              </div>
+            </div>
+          )}
+
           <div className={`grid grid-cols-1 gap-4 ${parseFloat(handlingFee) > 0 ? 'md:grid-cols-4' : 'md:grid-cols-3'}`}>
             <div className="bg-gradient-to-br from-blue-50 to-blue-100 rounded-lg p-6 border border-blue-200">
               <div className="flex items-center justify-between mb-2">
@@ -508,7 +605,7 @@ export default function SpotPriceAnalysis({ profile, onResultChange }: SpotPrice
             )}
           </div>
 
-          {/* EG-Vergleich Section */}
+          {/* Vergleich mit EG-Preis oder Fixpreis */}
           <div className="bg-white rounded-lg shadow-md border border-white p-6">
             <div className="flex items-center justify-between mb-4">
               <div className="flex items-center gap-3">
@@ -520,8 +617,18 @@ export default function SpotPriceAnalysis({ profile, onResultChange }: SpotPrice
                   className="w-5 h-5 text-sky-600 rounded focus:ring-sky-500"
                 />
                 <label htmlFor="egComparisonToggle" className="text-lg font-semibold text-gray-900 cursor-pointer">
-                  Vergleich: Spot vs. EG-Preis
+                  Vergleich: Spot vs.
                 </label>
+                <select
+                  id="comparisonType"
+                  aria-label="Vergleichspreis"
+                  value={comparisonType}
+                  onChange={(e) => setComparisonType(e.target.value as SpotComparisonType)}
+                  className="px-3 py-1.5 text-base font-semibold text-gray-900 border border-gray-300 rounded-lg bg-white focus:ring-2 focus:ring-sky-500 focus:border-sky-500"
+                >
+                  <option value="eg">{SPOT_COMPARISON_LABELS.eg.price}</option>
+                  <option value="fix">{SPOT_COMPARISON_LABELS.fix.price}</option>
+                </select>
               </div>
             </div>
 
@@ -529,7 +636,7 @@ export default function SpotPriceAnalysis({ profile, onResultChange }: SpotPrice
               <div className="space-y-6">
                 <div className="max-w-xs">
                   <label htmlFor="egComparisonPrice" className="block text-sm font-medium text-gray-700 mb-1">
-                    EG-Preis (ct/kWh)
+                    {comparisonLabels.price} (ct/kWh)
                   </label>
                   <input
                     type="number"
@@ -570,13 +677,13 @@ export default function SpotPriceAnalysis({ profile, onResultChange }: SpotPrice
 
                         <div className="bg-gradient-to-br from-amber-50 to-amber-100 rounded-lg p-5 border border-amber-200">
                           <p className="text-sm font-medium text-amber-800 mb-1">
-                            EG-{isProducer ? 'Gutschrift' : 'Kosten'}
+                            {comparisonLabels.short}-{isProducer ? 'Gutschrift' : 'Kosten'}
                           </p>
                           <p className="text-2xl font-bold text-amber-900">
                             {formatNumberGerman(egTotal)} €
                           </p>
                           <p className="text-xs text-amber-700 mt-1">
-                            Festpreis: {egComparisonPrice} ct/kWh
+                            {comparisonLabels.priceNote}: {egComparisonPrice} ct/kWh
                           </p>
                         </div>
 
@@ -586,15 +693,15 @@ export default function SpotPriceAnalysis({ profile, onResultChange }: SpotPrice
                             : 'from-emerald-50 to-emerald-100 border-emerald-200'
                         }`}>
                           <p className={`text-sm font-medium mb-1 ${spotIsBetter ? 'text-red-800' : 'text-emerald-800'}`}>
-                            {spotIsBetter ? 'Vorteil Spot' : 'Vorteil EG'}
+                            {spotIsBetter ? 'Vorteil Spot' : `Vorteil ${comparisonLabels.short}`}
                           </p>
                           <p className={`text-2xl font-bold ${spotIsBetter ? 'text-red-900' : 'text-emerald-900'}`}>
                             {formatNumberGerman(Math.abs(difference))} €
                           </p>
                           <p className={`text-xs mt-1 ${spotIsBetter ? 'text-red-700' : 'text-emerald-700'}`}>
                             {isProducer
-                              ? (spotIsBetter ? 'Spot-Gutschrift höher als EG' : 'EG-Gutschrift höher als Spot')
-                              : (spotIsBetter ? 'Spot-Kosten niedriger als EG' : 'EG-Kosten niedriger als Spot')
+                              ? (spotIsBetter ? `Spot-Gutschrift höher als ${comparisonLabels.short}` : `${comparisonLabels.short}-Gutschrift höher als Spot`)
+                              : (spotIsBetter ? `Spot-Kosten niedriger als ${comparisonLabels.short}` : `${comparisonLabels.short}-Kosten niedriger als Spot`)
                             }
                           </p>
                         </div>
@@ -616,7 +723,7 @@ export default function SpotPriceAnalysis({ profile, onResultChange }: SpotPrice
                                   Spot{fee > 0 ? ' + Fee' : ''} (€)
                                 </th>
                                 <th className="px-4 py-3 text-right text-xs font-medium text-gray-500 uppercase tracking-wider">
-                                  EG (€)
+                                  {comparisonLabels.short} (€)
                                 </th>
                                 <th className="px-4 py-3 text-right text-xs font-medium text-gray-500 uppercase tracking-wider">
                                   Differenz (€)

@@ -3,7 +3,8 @@ import { Upload, Trash2, RefreshCw, AlertCircle, CheckCircle, ChevronLeft, Chevr
 import { utcToCETDate } from '../lib/utils';
 import { supabase } from '../lib/supabase';
 import { parseEPEXSpotPricesFromFile, EPEXSpotPrice } from '../lib/epex-parser';
-import { fetchSpotPricesFromEnergyCharts } from '../lib/energy-charts-api';
+import { fetchSpotPricesFromEnergyCharts, formatFailedRanges } from '../lib/energy-charts-api';
+import { saveSpotPrices } from '../lib/spot-price-store';
 import { format, startOfMonth, startOfWeek, addYears, subYears, addMonths, subMonths, addWeeks, subWeeks, addDays, subDays } from 'date-fns';
 import { de } from 'date-fns/locale';
 import SpotPriceChart from './charts/SpotPriceChart';
@@ -234,50 +235,31 @@ export default function SpotPriceManagement() {
         throw new Error(fetchResult.error || 'Failed to fetch data from API');
       }
 
-      const { data: { user } } = await supabase.auth.getUser();
+      const saveResult = await saveSpotPrices(fetchResult.data);
+      await loadSpotPriceStatus();
 
-      if (!user) {
-        localStorage.setItem('spot_prices_local', JSON.stringify({
-          data: fetchResult.data.map(price => ({
-            timestamp: price.timestamp.toISOString(),
-            price_eur_mwh: price.priceEurMwh,
-            price_ct_kwh: price.priceCtKwh,
-          })),
-          dateRange: fetchResult.dateRange,
-        }));
+      if (saveResult.saved > 0) {
         const actualStart = format(fetchResult.dateRange!.start, 'dd.MM.yyyy HH:mm');
         const actualEnd = format(fetchResult.dateRange!.end, 'dd.MM.yyyy HH:mm');
-        setSuccess(`Erfolgreich ${fetchResult.data.length} Preise geladen (${actualStart} - ${actualEnd})`);
-        await loadSpotPriceStatus();
-      } else {
-        const spotPriceRecords = fetchResult.data.map(price => ({
-          user_id: user.id,
-          timestamp: price.timestamp.toISOString(),
-          price_eur_mwh: price.priceEurMwh,
-          price_ct_kwh: price.priceCtKwh,
-        }));
+        setSuccess(`Erfolgreich ${saveResult.saved} Preise geladen (${actualStart} - ${actualEnd})`);
+      }
 
-        const batchSize = 1000;
-        for (let i = 0; i < spotPriceRecords.length; i += batchSize) {
-          const batch = spotPriceRecords.slice(i, i + batchSize);
-          const { error: upsertError } = await supabase
-            .from('spot_prices')
-            .upsert(batch, {
-              onConflict: 'user_id,timestamp',
-              ignoreDuplicates: false
-            });
-
-          if (upsertError) throw upsertError;
-        }
-
-        const actualStart = format(fetchResult.dateRange!.start, 'dd.MM.yyyy HH:mm');
-        const actualEnd = format(fetchResult.dateRange!.end, 'dd.MM.yyyy HH:mm');
-        setSuccess(`Erfolgreich ${fetchResult.data.length} Preise geladen (${actualStart} - ${actualEnd})`);
-        await loadSpotPriceStatus();
+      // Unvollständige Abrufe oder abgebrochenes Speichern nicht verschweigen
+      const problems: string[] = [];
+      if (saveResult.error) {
+        problems.push(`Speichern abgebrochen: nur ${saveResult.saved} von ${saveResult.total} Preisen gespeichert (${saveResult.error}).`);
+      }
+      if (fetchResult.failedRanges && fetchResult.failedRanges.length > 0) {
+        problems.push(`Nicht geladen: ${formatFailedRanges(fetchResult.failedRanges)} (${fetchResult.failedRanges[0].error})`);
+      }
+      if (problems.length > 0) {
+        setError(problems.join(' '));
       }
 
       setShowApiModal(false);
-      await loadFullSpotPriceData();
+      if (saveResult.saved > 0) {
+        await loadFullSpotPriceData();
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'API-Abruf fehlgeschlagen');
     } finally {
